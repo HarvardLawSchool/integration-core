@@ -250,52 +250,94 @@ Resources:
       LogGroupName: !Sub "/aws/lambda/${Lambda}"
       RetentionInDays: !FindInMap [EnvToRetention, !Ref Environment, Days]
 
+  TimeoutMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref LogGroup
+      FilterPattern: '"Task timed out"'
+      MetricTransformations:
+        - MetricNamespace: !Sub "Integrations/${AWS::StackName}"
+          MetricName: TimeoutCount
+          MetricValue: "1"
+          DefaultValue: 0
+
+  # Runtime crashes and OOM kills (timeouts are counted separately above)
   RuntimeErrorMetricFilter:
     Type: AWS::Logs::MetricFilter
     Properties:
       LogGroupName: !Ref LogGroup
-      FilterPattern: '?"Task timed out" ?"Runtime exited with error" ?"Process exited before completing" ?"signal: killed"'
+      FilterPattern: '?"Runtime exited with error" ?"Process exited before completing" ?"signal: killed"'
       MetricTransformations:
         - MetricNamespace: !Sub "Integrations/${AWS::StackName}"
           MetricName: RuntimeErrorCount
           MetricValue: "1"
           DefaultValue: 0
 
-  ErrorAlarm:
+  # Alarm names double as the notification email subject, so each carries a
+  # [TYPE] tag that makes the failure category scannable in an inbox.
+  # AlarmDescription is the first field in the email body, so it carries the
+  # triage hint (log group and what to search for).
+  #
+  # AppErrorCount is produced by AppErrorMetricFilter in app-template.yml, not
+  # here: CloudFormation requires every nested template to declare at least one
+  # resource, and that filter is the one app-template.yml always keeps.
+  AppErrorAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmDescription: !Sub "ERROR logs detected in ${AWS::StackName}"
-      ComparisonOperator: GreaterThanOrEqualToThreshold
-      Threshold: 1
+      AlarmName: !Sub "[APP-ERROR] ${AWS::StackName}"
+      AlarmDescription: !Sub "Application ERROR logs detected in ${AWS::StackName}. Search log group ${LogGroup} for level ERROR."
+      Namespace: !Sub "Integrations/${AWS::StackName}"
+      MetricName: AppErrorCount
+      Statistic: Sum
+      Period: 3600
       EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions:
         - !If [UseLocalAlertTopic, !Ref LocalAlertTopic, !Ref AlertTopicArn]
-      Metrics:
-        - Id: appErrors
-          ReturnData: false
-          MetricStat:
-            Metric:
-              Namespace: !Sub "Integrations/${AWS::StackName}"
-              MetricName: AppErrorCount
-            Period: 3600
-            Stat: Sum
-        - Id: runtimeErrors
-          ReturnData: false
-          MetricStat:
-            Metric:
-              Namespace: !Sub "Integrations/${AWS::StackName}"
-              MetricName: RuntimeErrorCount
-            Period: 3600
-            Stat: Sum
-        - Id: totalErrors
-          ReturnData: true
-          Expression: appErrors + runtimeErrors
+
+  # A real timeout also fires DurationAlarm ([NEAR-TIMEOUT]), since max duration
+  # then equals the timeout
+  TimeoutAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "[TIMEOUT] ${AWS::StackName}"
+      AlarmDescription: !Sub "Lambda hit its ${LambdaTimeout}s timeout in ${AWS::StackName}. Search log group ${LogGroup} for \"Task timed out\"."
+      Namespace: !Sub "Integrations/${AWS::StackName}"
+      MetricName: TimeoutCount
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !If [UseLocalAlertTopic, !Ref LocalAlertTopic, !Ref AlertTopicArn]
+
+  # Platform-level failures: runtime crashes, OOM kills
+  # (see RuntimeErrorMetricFilter for the exact patterns)
+  RuntimeErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "[CRASH] ${AWS::StackName}"
+      AlarmDescription: !Sub "Lambda runtime crash or out-of-memory kill detected in ${AWS::StackName}. Search log group ${LogGroup} for \"Runtime exited\" or \"signal: killed\"."
+      Namespace: !Sub "Integrations/${AWS::StackName}"
+      MetricName: RuntimeErrorCount
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !If [UseLocalAlertTopic, !Ref LocalAlertTopic, !Ref AlertTopicArn]
 
   # Uses built-in Lambda metrics — no log group or filter needed
   ThrottleAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
+      AlarmName: !Sub "[THROTTLE] ${AWS::StackName}"
       AlarmDescription: !Sub "Lambda throttling detected in ${AWS::StackName}"
       MetricName: Throttles
       Namespace: AWS/Lambda
@@ -317,6 +359,7 @@ Resources:
   DurationAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
+      AlarmName: !Sub "[NEAR-TIMEOUT] ${AWS::StackName}"
       Threshold: !Ref DurationAlarmThresholdMs
       AlarmDescription: !Sub "Lambda duration exceeds ~80% of timeout (${DurationAlarmThresholdMs}ms) in ${AWS::StackName}"
       MetricName: Duration
@@ -328,6 +371,7 @@ Resources:
       Period: 3600 # 1 hour window
       EvaluationPeriods: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
       AlarmActions:
         - !If [UseLocalAlertTopic, !Ref LocalAlertTopic, !Ref AlertTopicArn]
 
@@ -335,12 +379,13 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Condition: MonitorSchedule
     Properties:
+      AlarmName: !Sub "[SCHEDULE-MISSED] ${AWS::StackName}"
       AlarmDescription: !Sub "Scheduled rule did not fire in ${AWS::StackName}"
       # AWS/Scheduler InvocationAttemptCount is used rather than AWS/Lambda Invocations because:
       # - It is schedule-specific and won't be masked by webhook invocations
       #   when TriggerType is "both"
       # - It signals at the Scheduler level, upstream of Lambda execution
-      # Complements ErrorAlarm: that catches Lambda ran but failed;
+      # Complements AppErrorAlarm/TimeoutAlarm/RuntimeErrorAlarm: those catch Lambda ran but failed;
       # this catches Lambda never ran at all
       MetricName: InvocationAttemptCount
       Namespace: AWS/Scheduler
@@ -427,10 +472,26 @@ Outputs:
     Description: Overrides org-shared AlertTopicArn notifications recipient
     Value: !Ref AlertEmailOverride
 
-  ErrorAlarmName:
-    Value: !Ref ErrorAlarm
-    Description: "CloudWatch alarm name — fires when ERROR logs or Lambda runtime errors are detected"
+  AppErrorAlarmName:
+    Value: !Ref AppErrorAlarm
+    Description: "CloudWatch alarm name — fires when application ERROR logs are detected"
 
-  ErrorAlarmArn:
-    Value: !GetAtt ErrorAlarm.Arn
+  AppErrorAlarmArn:
+    Value: !GetAtt AppErrorAlarm.Arn
+    Description: "CloudWatch alarm ARN"
+
+  TimeoutAlarmName:
+    Value: !Ref TimeoutAlarm
+    Description: "CloudWatch alarm name — fires on Lambda timeouts"
+
+  TimeoutAlarmArn:
+    Value: !GetAtt TimeoutAlarm.Arn
+    Description: "CloudWatch alarm ARN"
+
+  RuntimeErrorAlarmName:
+    Value: !Ref RuntimeErrorAlarm
+    Description: "CloudWatch alarm name — fires on Lambda runtime crashes or OOM kills"
+
+  RuntimeErrorAlarmArn:
+    Value: !GetAtt RuntimeErrorAlarm.Arn
     Description: "CloudWatch alarm ARN"
